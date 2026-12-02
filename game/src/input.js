@@ -1,72 +1,59 @@
-// Keyboard and mouse input state. The game reads a thrust vector each fixed step,
-// so a key pressed this frame moves the ship in the same frame.
+import { FIELD } from './config.js';
 
-const KEYMAP = {
-  ArrowUp: 'up',
-  KeyW: 'up',
-  ArrowDown: 'down',
-  KeyS: 'down',
-  ArrowLeft: 'left',
-  KeyA: 'left',
-  ArrowRight: 'right',
-  KeyD: 'right',
+const directions = {
+  ArrowLeft: [-1, 0], KeyA: [-1, 0], ArrowRight: [1, 0], KeyD: [1, 0],
+  ArrowUp: [0, -1], KeyW: [0, -1], ArrowDown: [0, 1], KeyS: [0, 1],
 };
+const actions = { Enter: 'start', KeyR: 'restart', KeyP: 'pause', KeyM: 'mute' };
 
-export function createInput(canvas) {
-  const held = { up: false, down: false, left: false, right: false };
-  const pressed = new Set();
-  let mouse = { x: 0, y: 0, active: false };
-  let hasFocus = true;
+export function bindInput(canvas, act) {
+  const held = new Set();
+  let pointer = null;
 
-  function onKeyDown(event) {
-    const action = KEYMAP[event.code];
-    if (action) {
-      held[action] = true;
+  addEventListener('keydown', event => {
+    if (directions[event.code]) {
       event.preventDefault();
+      held.add(event.code);
     }
-    if (['Enter', 'KeyR', 'KeyP', 'KeyM'].includes(event.code)) pressed.add(event.code);
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(event.code)) {
-      event.preventDefault();
-    }
-  }
+    if (actions[event.code] && !event.repeat) act(actions[event.code]);
+  });
+  addEventListener('keyup', event => held.delete(event.code));
+  addEventListener('blur', () => {
+    held.clear();
+    pointer = null;
+  });
 
-  function onKeyUp(event) {
-    const action = KEYMAP[event.code];
-    if (action) held[action] = false;
-  }
-
-  function onMouseMove(event) {
+  function aim(event) {
     const rect = canvas.getBoundingClientRect();
-    mouse = { x: event.clientX - rect.left, y: event.clientY - rect.top, active: true };
+    pointer = {
+      x: (event.clientX - rect.left) * FIELD.width / rect.width,
+      y: (event.clientY - rect.top) * FIELD.height / rect.height,
+    };
   }
 
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  canvas.addEventListener('mousemove', onMouseMove);
-  window.addEventListener('blur', () => { hasFocus = false; });
-  window.addEventListener('focus', () => { hasFocus = true; });
+  canvas.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    canvas.setPointerCapture(event.pointerId);
+    aim(event);
+    act('click');
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (canvas.hasPointerCapture(event.pointerId)) aim(event);
+  });
+  canvas.addEventListener('lostpointercapture', () => { pointer = null; });
 
-  return {
-    /** Thrust vector for this step: each component in [-1, 1]. */
-    thrust() {
-      const x = (held.right ? 1 : 0) - (held.left ? 1 : 0);
-      const y = (held.down ? 1 : 0) - (held.up ? 1 : 0);
-      return { x, y };
-    },
-    mouse,
-    hasFocus() {
-      return hasFocus;
-    },
-    /** True once for each press of the named code, then cleared. */
-    wasPressed(code) {
-      if (pressed.has(code)) {
-        pressed.delete(code);
-        return true;
-      }
-      return false;
-    },
-    clearPressed() {
-      pressed.clear();
-    },
+  return ship => {
+    let x = 0;
+    let y = 0;
+    for (const code of held) {
+      x += directions[code][0];
+      y += directions[code][1];
+    }
+    if (pointer && !x && !y) {
+      x = (pointer.x - ship.x) / 45;
+      y = (pointer.y - ship.y) / 45;
+    }
+    const length = Math.max(1, Math.hypot(x, y));
+    return { x: x / length, y: y / length };
   };
 }

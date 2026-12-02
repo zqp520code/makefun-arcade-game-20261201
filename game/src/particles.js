@@ -1,81 +1,38 @@
-// Particles: thruster trail, delivery bursts, near-miss sparks and explosion
-// debris. A fixed pool, no allocation during play.
+import { INK } from './config.js';
+import { mulberry32 } from './random.js';
 
-export const KIND_SPARK = 'spark';
-export const KIND_TRAIL = 'trail';
-export const KIND_BURST = 'burst';
-export const KIND_DEBRIS = 'debris';
+export function createParticles(seed) {
+  return { flecks: [], labels: [], random: mulberry32(seed ^ 0x91ab6d), trail: 0 };
+}
 
-const POOL = 240;
-
-export function createParticles() {
-  const items = [];
-  for (let i = 0; i < POOL; i += 1) {
-    items.push({ active: false, kind: KIND_SPARK, x: 0, y: 0, vx: 0, vy: 0, life: 0, maxLife: 1, size: 2, color: '#ffffff' });
+export function burst(fx, x, y, color, count, speed) {
+  for (let i = 0; i < count; i++) {
+    const angle = fx.random() * Math.PI * 2;
+    const impulse = speed * (0.25 + fx.random() * 0.75);
+    const life = 0.24 + fx.random() * 0.48;
+    fx.flecks.push({ x, y, vx: Math.cos(angle) * impulse, vy: Math.sin(angle) * impulse, color, life, max: life });
   }
+}
 
-  function spawn(kind, x, y, vx, vy, life, size, color) {
-    for (let i = 0; i < POOL; i += 1) {
-      const p = items[i];
-      if (p.active) continue;
-      p.active = true;
-      p.kind = kind;
-      p.x = x;
-      p.y = y;
-      p.vx = vx;
-      p.vy = vy;
-      p.life = life;
-      p.maxLife = life;
-      p.size = size;
-      p.color = color;
-      return;
-    }
+export function label(fx, x, y, text, color) {
+  fx.labels.push({ x, y, text, color, life: 1.15 });
+}
+
+export function tickParticles(fx, dt, ship) {
+  fx.trail -= dt;
+  if (ship.thrust && fx.trail <= 0) {
+    fx.trail = 0.021;
+    burst(fx, ship.x - Math.cos(ship.angle) * 18, ship.y - Math.sin(ship.angle) * 18, INK.cyan, 2, 55);
   }
-
-  return {
-    items,
-    spawn,
-    burst(x, y, color, count, speed) {
-      for (let i = 0; i < count; i += 1) {
-        const a = (i / count) * Math.PI * 2 + Math.random() * 0.5;
-        const s = speed * (0.4 + Math.random() * 0.8);
-        spawn(KIND_BURST, x, y, Math.cos(a) * s, Math.sin(a) * s, 0.5 + Math.random() * 0.4, 2 + Math.random() * 3, color);
-      }
-    },
-    spark(x, y) {
-      for (let i = 0; i < 10; i += 1) {
-        const a = Math.random() * Math.PI * 2;
-        const s = 60 + Math.random() * 160;
-        spawn(KIND_SPARK, x, y, Math.cos(a) * s, Math.sin(a) * s, 0.35, 2, '#ffe14d');
-      }
-    },
-    debris(x, y, color) {
-      for (let i = 0; i < 22; i += 1) {
-        const a = Math.random() * Math.PI * 2;
-        const s = 40 + Math.random() * 220;
-        spawn(KIND_DEBRIS, x, y, Math.cos(a) * s, Math.sin(a) * s, 0.7 + Math.random() * 0.5, 2 + Math.random() * 4, color);
-      }
-    },
-    trail(x, y, vx, vy) {
-      spawn(KIND_TRAIL, x, y, vx * 0.3, vy * 0.3, 0.28, 3, '#37e0ff');
-    },
-    step(dt) {
-      for (let i = 0; i < POOL; i += 1) {
-        const p = items[i];
-        if (!p.active) continue;
-        p.life -= dt;
-        if (p.life <= 0) {
-          p.active = false;
-          continue;
-        }
-        p.x += p.vx * dt;
-        p.y += p.vy * dt;
-        p.vx *= 1 - 1.8 * dt;
-        p.vy *= 1 - 1.8 * dt;
-      }
-    },
-    clear() {
-      for (let i = 0; i < POOL; i += 1) items[i].active = false;
-    },
-  };
+  for (const fleck of fx.flecks) {
+    fleck.x += fleck.vx * dt;
+    fleck.y += fleck.vy * dt;
+    fleck.life -= dt;
+  }
+  for (const popup of fx.labels) {
+    popup.y -= 28 * dt;
+    popup.life -= dt;
+  }
+  fx.flecks = fx.flecks.filter(fleck => fleck.life > 0);
+  fx.labels = fx.labels.filter(popup => popup.life > 0);
 }

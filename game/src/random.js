@@ -1,23 +1,9 @@
-// Seeded random numbers (mulberry32) so the staged screenshot scenes are the
-// same frame every time, for a given seed.
-
-export function makeRng(seed) {
-  let a = seed >>> 0;
-  return function next() {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+export function mulberry32(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let bits = Math.imul(state ^ (state >>> 15), 1 | state);
+    bits ^= bits + Math.imul(bits ^ (bits >>> 7), 61 | bits);
+    return ((bits ^ (bits >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-/** A random number in [min, max). */
-export function range(rng, min, max) {
-  return min + rng() * (max - min);
-}
-
-/** Pick one element of an array. */
-export function pick(rng, list) {
-  return list[Math.floor(rng() * list.length)];
 }

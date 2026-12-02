@@ -1,350 +1,234 @@
-// The game world: ship, parcels, asteroids, docks, waves, collisions, scoring,
-// combo and game over. Pure simulation — it knows nothing about the canvas or
-// the keyboard; main.js feeds it a thrust vector each fixed step.
-
-import { ASTEROID, COMBO, DOCK, FIELD, LIVES, PARCEL, SHIP, WAVE } from './config.js';
-import { makeRng, range } from './random.js';
-
-export const EVENT_NONE = 0;
-export const EVENT_PICKUP = 1;
-export const EVENT_DELIVER = 2;
-export const EVENT_HIT = 4;
-export const EVENT_OVER = 8;
-export const EVENT_WAVE = 16;
-export const EVENT_NEARMISS = 32;
-export const EVENT_EXPRESS_LOST = 64;
-export const EVENT_EXPRESS_TICK = 128;
+import { FIELD, FLIGHT, SCORE, INK, sector } from './config.js';
+import { mulberry32 } from './random.js';
+import { burst, createParticles, label, tickParticles } from './particles.js';
 
 const TAU = Math.PI * 2;
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
-function dist(ax, ay, bx, by) {
-  const dx = ax - bx;
-  const dy = ay - by;
-  return Math.sqrt(dx * dx + dy * dy);
+export function createWorld(seed, best = 0, sound = () => {}) {
+  const world = {
+    random: mulberry32(seed), fx: createParticles(seed), sound, best,
+    state: 'title', time: 0, sectorTime: 0, wave: 1, score: 0, delivered: 0,
+    progress: 0, chain: 0, cargo: null, hull: FLIGHT.hull, notice: '', noticeTime: 0,
+    banner: 0, shake: 0,
+  };
+  resetShip(world);
+  enterWave(world);
+  return world;
 }
 
-export function createWorld() {
-  const world = {
-    seed: 1,
-    rng: makeRng(1),
-    time: 0,
-    score: 0,
-    best: 0,
-    wave: 1,
-    hull: LIVES,
-    combo: 1,
-    delivered: 0,
-    deliveredInWave: 0,
-    nearMisses: 0,
-    over: false,
-    paused: false,
-    banner: '',
-    bannerTime: 0,
-    shake: 0,
-    lastEvent: null,
-    ship: { x: FIELD.width / 2, y: FIELD.height / 2, vx: 0, vy: 0, angle: -Math.PI / 2, invuln: 0, carrying: null },
-    parcels: [],
-    asteroids: [],
-    docks: [],
-    popups: [],
-    spawnTimer: 0,
+function resetShip(world) {
+  world.ship = { x: 375, y: 350, vx: 0, vy: 0, angle: -0.5, shield: 0, thrust: false };
+}
+
+export function addScore(world, points) {
+  world.score += points;
+  world.best = Math.max(world.best, world.score);
+}
+
+export function enterWave(world) {
+  world.rules = sector(world.wave);
+  world.progress = 0;
+  world.sectorTime = 0;
+  world.nextExpress = 6;
+  world.cargo = null;
+  world.banner = 1.2;
+  world.docks = [{ x: 760, y: 295, radius: 40, name: 'A' }];
+  if (world.wave >= 5) world.docks.push({ x: 210, y: 310, radius: 35, name: 'B' });
+  moveDocks(world);
+  world.rocks = Array.from({ length: world.rules.rocks }, (_, index) => spawnRock(world, index));
+  world.parcels = [];
+  for (let index = 0; index < world.rules.parcels; index++) {
+    world.parcels.push(spawnParcel(world));
+  }
+}
+
+function spawnRock(world, index) {
+  const random = world.random;
+  const lane = index % 4;
+  const x = lane < 2 ? (lane === 0 ? FIELD.left : FIELD.right) : 70 + random() * 820;
+  const y = lane >= 2 ? (lane === 2 ? FIELD.top : FIELD.bottom) : 145 + random() * 365;
+  const course = Math.atan2(326 - y, 480 - x) + (random() - 0.5) * 1.8;
+  const speed = world.rules.drift * (0.65 + random() * 0.7);
+  const tumbler = world.wave >= 3 && index % 3 === 0;
+  return {
+    x, y, vx: Math.cos(course) * speed, vy: Math.sin(course) * speed,
+    radius: 16 + random() * 17, angle: random() * TAU,
+    spin: (random() - 0.5) * (tumbler ? 5 : 1.4), tumbler, phase: random() * TAU,
+    contour: Array.from({ length: 9 }, () => 0.78 + random() * 0.22), close: false, blocked: false,
   };
+}
 
-  function addPopup(x, y, text, color) {
-    world.popups.push({ x, y, text, color, life: 1.1 });
-    if (world.popups.length > 12) world.popups.shift();
+function spawnParcel(world, express = false) {
+  let parcel;
+  for (let attempt = 0; attempt < 36; attempt++) {
+    parcel = {
+      x: 75 + world.random() * 810,
+      y: 151 + world.random() * 350,
+      express,
+      life: SCORE.expressLife,
+    };
+    if (distance(parcel, world.ship) > 91 &&
+        world.docks.every(dock => distance(parcel, dock) > 103) &&
+        world.rocks.every(rock => distance(parcel, rock) > rock.radius + 16) &&
+        world.parcels.every(other => distance(parcel, other) > 44)) break;
   }
+  return parcel;
+}
 
-  function farFromShip(x, y, minDist) {
-    return dist(x, y, world.ship.x, world.ship.y) > minDist;
+export function stepWorld(world, dt, heading) {
+  if (world.state !== 'playing') return;
+  const { ship, fx } = world;
+  world.time += dt;
+  world.sectorTime += dt;
+  world.banner = Math.max(0, world.banner - dt);
+  world.noticeTime = Math.max(0, world.noticeTime - dt);
+  world.shake = Math.max(0, world.shake - dt);
+  ship.shield = Math.max(0, ship.shield - dt);
+  fly(ship, heading, dt);
+  tickParticles(fx, dt, ship);
+  moveDocks(world);
+
+  for (const rock of world.rocks) {
+    moveRock(rock, dt, world.sectorTime);
+    checkRock(world, rock);
+    if (world.state === 'over') return;
   }
+  updateParcels(world, dt);
+}
 
-  function randomSpot(margin, minFromShip) {
-    for (let tries = 0; tries < 20; tries += 1) {
-      const x = range(world.rng, margin, FIELD.width - margin);
-      const y = range(world.rng, margin + 70, FIELD.height - margin);
-      if (farFromShip(x, y, minFromShip)) return { x, y };
+function fly(ship, heading, dt) {
+  ship.thrust = Math.hypot(heading.x, heading.y) > 0.04;
+  if (ship.thrust) ship.angle = Math.atan2(heading.y, heading.x);
+  const damping = Math.exp(-FLIGHT.drag * dt);
+  ship.vx = (ship.vx + heading.x * FLIGHT.thrust * dt) * damping;
+  ship.vy = (ship.vy + heading.y * FLIGHT.thrust * dt) * damping;
+  const cap = Math.max(1, Math.hypot(ship.vx, ship.vy) / FLIGHT.speed);
+  ship.vx /= cap;
+  ship.vy /= cap;
+  const x = ship.x + ship.vx * dt;
+  const y = ship.y + ship.vy * dt;
+  ship.x = clamp(x, FIELD.left + 12, FIELD.right - 12);
+  ship.y = clamp(y, FIELD.top + 12, FIELD.bottom - 12);
+  if (ship.x !== x) ship.vx = 0;
+  if (ship.y !== y) ship.vy = 0;
+}
+
+function moveDocks(world) {
+  const moving = world.docks[1];
+  if (!moving) return;
+  moving.x = 240 + Math.sin(world.sectorTime * 0.43) * 108;
+  moving.y = 326 + Math.cos(world.sectorTime * 0.7) * 112;
+}
+
+function moveRock(rock, dt, time) {
+  if (rock.tumbler) {
+    const turn = Math.sin(time * 2.5 + rock.phase) * dt * 2.7;
+    const cos = Math.cos(turn);
+    const sin = Math.sin(turn);
+    [rock.vx, rock.vy] = [rock.vx * cos - rock.vy * sin, rock.vx * sin + rock.vy * cos];
+  }
+  rock.x += rock.vx * dt;
+  rock.y += rock.vy * dt;
+  rock.angle += rock.spin * dt;
+  const margin = rock.radius + 4;
+  if (rock.x < FIELD.left - margin) rock.x = FIELD.right + margin;
+  if (rock.x > FIELD.right + margin) rock.x = FIELD.left - margin;
+  if (rock.y < FIELD.top - margin) rock.y = FIELD.bottom + margin;
+  if (rock.y > FIELD.bottom + margin) rock.y = FIELD.top - margin;
+}
+
+function checkRock(world, rock) {
+  const { ship, fx } = world;
+  const gap = distance(ship, rock) - rock.radius * 0.86 - FLIGHT.radius;
+  if (gap <= 0) {
+    rock.blocked = true;
+    if (!ship.shield) hit(world);
+  }
+  if (gap < 18) {
+    if (!rock.close) rock.blocked = gap <= 0 || Boolean(ship.shield);
+    rock.close = true;
+  } else if (gap > 24 && rock.close) {
+    if (!rock.blocked && !ship.shield && Math.hypot(ship.vx, ship.vy) > 95) {
+      addScore(world, SCORE.near);
+      burst(fx, ship.x, ship.y, INK.gold, 16, 100);
+      label(fx, ship.x, ship.y - 18, 'NEAR MISS +10', INK.gold);
+      world.sound('near');
     }
-    return { x: range(world.rng, margin, FIELD.width - margin), y: range(world.rng, margin + 70, FIELD.height - margin) };
+    rock.close = false;
   }
+}
 
-  function spawnParcel(express) {
-    if (world.parcels.length >= PARCEL.maxOnField) return;
-    const spot = randomSpot(60, 140);
-    const angle = world.rng() * TAU;
-    world.parcels.push({
-      x: spot.x,
-      y: spot.y,
-      vx: Math.cos(angle) * PARCEL.drift * (0.5 + world.rng()),
-      vy: Math.sin(angle) * PARCEL.drift * (0.5 + world.rng()),
-      radius: PARCEL.radius,
-      express: express ?? world.rng() < PARCEL.expressChance,
-      life: PARCEL.expressLifetime,
-      blink: world.rng() * TAU,
-    });
+function hit(world) {
+  const { ship, fx } = world;
+  world.hull--;
+  world.chain = 0;
+  world.notice = 'HULL HIT — ROCK';
+  world.noticeTime = 2;
+  world.shake = 0.32;
+  burst(fx, ship.x, ship.y, INK.rust, 36, 180);
+  if (world.cargo) {
+    if (!world.cargo.express) world.parcels.push(spawnParcel(world));
+    world.cargo = null;
   }
-
-  function spawnAsteroid() {
-    const spot = randomSpot(50, 220);
-    const angle = world.rng() * TAU;
-    const speed = Math.min(ASTEROID.maxSpeed, ASTEROID.baseSpeed + ASTEROID.speedPerWave * world.wave) * (0.7 + world.rng() * 0.6);
-    const tumbler = world.wave >= ASTEROID.tumblerFromWave && world.rng() < ASTEROID.tumblerChance;
-    world.asteroids.push({
-      x: spot.x,
-      y: spot.y,
-      vx: Math.cos(angle) * speed,
-      vy: Math.sin(angle) * speed,
-      radius: range(world.rng, ASTEROID.minRadius, ASTEROID.maxRadius),
-      spin: range(world.rng, -1.6, 1.6),
-      angle: world.rng() * TAU,
-      tumbler,
-      retarget: range(world.rng, 1, ASTEROID.retargetEvery),
-      nearMissReady: true,
-      nearMissTimer: 0,
-      craters: Math.floor(world.rng() * 3) + 1,
-      seed: world.rng() * TAU,
-    });
+  if (world.hull === 0) {
+    world.state = 'over';
+    world.sound('end');
+  } else {
+    ship.shield = FLIGHT.shield;
+    world.sound('hit');
   }
+}
 
-  function placeDocks() {
-    world.docks = [];
-    const count = world.wave >= DOCK.secondDockFromWave ? 2 : 1;
-    for (let i = 0; i < count; i += 1) {
-      const spot = randomSpot(90, 260);
-      world.docks.push({
-        x: spot.x,
-        y: spot.y,
-        radius: DOCK.radius,
-        phase: world.rng() * TAU,
-        driftAngle: world.rng() * TAU,
-      });
+function updateParcels(world, dt) {
+  const { ship, fx } = world;
+  for (const parcel of [...world.parcels, world.cargo]) {
+    if (parcel?.express) parcel.life -= dt;
+  }
+  world.parcels = world.parcels.filter(parcel => !parcel.express || parcel.life > 0);
+  if (world.cargo?.life <= 0) {
+    world.cargo = null;
+    world.notice = 'EXPRESS EXPIRED';
+    world.noticeTime = 1.4;
+    world.nextExpress = world.sectorTime + 5;
+  }
+  if (world.sectorTime >= world.nextExpress) {
+    if (!world.cargo?.express && !world.parcels.some(parcel => parcel.express)) {
+      world.parcels.push(spawnParcel(world, true));
+    }
+    world.nextExpress = world.sectorTime + 12;
+  }
+  if (!world.cargo) {
+    const parcel = world.parcels.find(candidate => distance(ship, candidate) < 23);
+    if (parcel) {
+      world.cargo = parcel;
+      world.parcels.splice(world.parcels.indexOf(parcel), 1);
+      burst(fx, parcel.x, parcel.y, parcel.express ? INK.gold : INK.amber, 14, 80);
+      world.sound('pickup');
     }
   }
+  if (!world.cargo) return;
+  const dock = world.docks.find(candidate => distance(ship, candidate) < candidate.radius);
+  if (dock) deliver(world, dock);
+}
 
-  function startWave(n) {
-    world.wave = n;
-    world.deliveredInWave = 0;
-    world.asteroids = [];
-    const count = ASTEROID.countForWave(n);
-    for (let i = 0; i < count; i += 1) spawnAsteroid();
-    placeDocks();
-    while (world.parcels.length < 2) spawnParcel(false);
-    world.banner = `WAVE ${n}`;
-    world.bannerTime = WAVE.bannerSeconds;
+function deliver(world, dock) {
+  const express = world.cargo.express;
+  const combo = Math.min(++world.chain, SCORE.maxCombo);
+  const points = (express ? SCORE.express : SCORE.parcel) * combo;
+  addScore(world, points);
+  world.cargo = null;
+  world.delivered++;
+  world.progress++;
+  burst(world.fx, dock.x, dock.y, INK.green, 38, 155);
+  label(world.fx, dock.x, dock.y - 36, `DELIVERED +${points}`, INK.green);
+  world.sound('delivery');
+  if (world.progress >= world.rules.quota) {
+    world.wave++;
+    enterWave(world);
+    world.sound('wave');
+  } else if (!express) {
+    world.parcels.push(spawnParcel(world));
   }
-
-  function reset(seed) {
-    world.seed = seed;
-    world.rng = makeRng(seed);
-    world.time = 0;
-    world.score = 0;
-    world.wave = 1;
-    world.hull = LIVES;
-    world.combo = 1;
-    world.delivered = 0;
-    world.deliveredInWave = 0;
-    world.nearMisses = 0;
-    world.over = false;
-    world.paused = false;
-    world.banner = '';
-    world.bannerTime = 0;
-    world.shake = 0;
-    world.lastEvent = null;
-    world.ship = { x: FIELD.width / 2, y: FIELD.height / 2 + 80, vx: 0, vy: 0, angle: -Math.PI / 2, invuln: 0, carrying: null };
-    world.parcels = [];
-    world.asteroids = [];
-    world.docks = [];
-    world.popups = [];
-    world.spawnTimer = 1.2;
-    startWave(1);
-    world.banner = 'WAVE 1 — CATCH · DELIVER · DODGE';
-  }
-
-  /** Jump straight to a wave (used by the wave screenshot scene). */
-  function setWave(n) {
-    world.wave = n;
-    world.deliveredInWave = 0;
-    world.asteroids = [];
-    const count = ASTEROID.countForWave(n);
-    for (let i = 0; i < count; i += 1) spawnAsteroid();
-    placeDocks();
-    world.parcels = [];
-    spawnParcel(true);
-    spawnParcel(false);
-    spawnParcel(false);
-    world.banner = `WAVE ${n}`;
-    world.bannerTime = WAVE.bannerSeconds;
-  }
-
-  function damage(rock) {
-    world.hull -= 1;
-    world.combo = 1;
-    world.ship.invuln = SHIP.invulnerable;
-    world.shake = 0.45;
-    // Knock the ship away from the rock so the hit reads clearly.
-    const d = Math.max(1, dist(world.ship.x, world.ship.y, rock.x, rock.y));
-    world.ship.vx = ((world.ship.x - rock.x) / d) * 260;
-    world.ship.vy = ((world.ship.y - rock.y) / d) * 260;
-    addPopup(world.ship.x, world.ship.y - 34, 'HULL HIT — ROCK', '#ff5a5a');
-    world.lastEvent = { type: 'hit', x: world.ship.x, y: world.ship.y };
-    if (world.hull <= 0) {
-      world.hull = 0;
-      world.over = true;
-      world.popups.length = 0;
-      world.lastEvent = { type: 'over', x: world.ship.x, y: world.ship.y };
-      return EVENT_HIT | EVENT_OVER;
-    }
-    return EVENT_HIT;
-  }
-
-  function step(dt, ix, iy) {
-    if (world.over || world.paused) return EVENT_NONE;
-    let events = EVENT_NONE;
-    world.time += dt;
-    const ship = world.ship;
-
-    // --- ship ---
-    ship.vx += ix * SHIP.thrust * dt;
-    ship.vy += iy * SHIP.thrust * dt;
-    const drag = Math.max(0, 1 - SHIP.drag * dt);
-    ship.vx *= drag;
-    ship.vy *= drag;
-    const speed = Math.sqrt(ship.vx * ship.vx + ship.vy * ship.vy);
-    if (speed > SHIP.maxSpeed) {
-      ship.vx = (ship.vx / speed) * SHIP.maxSpeed;
-      ship.vy = (ship.vy / speed) * SHIP.maxSpeed;
-    }
-    ship.x += ship.vx * dt;
-    ship.y += ship.vy * dt;
-    if (ship.x < SHIP.radius) { ship.x = SHIP.radius; ship.vx = Math.abs(ship.vx) * 0.4; }
-    if (ship.x > FIELD.width - SHIP.radius) { ship.x = FIELD.width - SHIP.radius; ship.vx = -Math.abs(ship.vx) * 0.4; }
-    if (ship.y < 64 + SHIP.radius) { ship.y = 64 + SHIP.radius; ship.vy = Math.abs(ship.vy) * 0.4; }
-    if (ship.y > FIELD.height - SHIP.radius) { ship.y = FIELD.height - SHIP.radius; ship.vy = -Math.abs(ship.vy) * 0.4; }
-    if (speed > 30) ship.angle = Math.atan2(ship.vy, ship.vx);
-    if (ship.invuln > 0) ship.invuln -= dt;
-    if (world.shake > 0) world.shake -= dt;
-    if (world.bannerTime > 0) world.bannerTime -= dt;
-
-    // --- docks drift (second dock from wave 5) ---
-    for (const dock of world.docks) {
-      dock.phase += dt;
-      if (world.wave >= DOCK.secondDockFromWave) {
-        dock.x += Math.cos(dock.driftAngle) * DOCK.driftSpeed * dt;
-        dock.y += Math.sin(dock.driftAngle) * DOCK.driftSpeed * dt;
-        if (dock.x < 90 || dock.x > FIELD.width - 90) dock.driftAngle = Math.PI - dock.driftAngle;
-        if (dock.y < 130 || dock.y > FIELD.height - 90) dock.driftAngle = -dock.driftAngle;
-      }
-    }
-
-    // --- parcels drift, express parcels expire ---
-    world.spawnTimer -= dt;
-    if (world.spawnTimer <= 0) {
-      spawnParcel();
-      world.spawnTimer = 1.6 + world.rng() * 1.2;
-    }
-    for (let i = world.parcels.length - 1; i >= 0; i -= 1) {
-      const p = world.parcels[i];
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      if (p.x < 30 || p.x > FIELD.width - 30) p.vx = -p.vx;
-      if (p.y < 90 || p.y > FIELD.height - 30) p.vy = -p.vy;
-      p.blink += dt * 6;
-      if (p.express) {
-        const before = Math.ceil(p.life);
-        p.life -= dt;
-        if (Math.ceil(p.life) < before && p.life < 3.2) events |= EVENT_EXPRESS_TICK;
-        if (p.life <= 0) {
-          world.parcels.splice(i, 1);
-          addPopup(p.x, p.y, 'EXPRESS LOST', '#8b96c2');
-          events |= EVENT_EXPRESS_LOST;
-          continue;
-        }
-      }
-      // Pickup: only when not already carrying.
-      if (!ship.carrying && dist(ship.x, ship.y, p.x, p.y) < SHIP.radius + p.radius + 4) {
-        ship.carrying = p;
-        world.parcels.splice(i, 1);
-        addPopup(p.x, p.y - 20, p.express ? 'EXPRESS!' : 'PARCEL SECURED', p.express ? '#ffe14d' : '#ffb02e');
-        world.lastEvent = { type: 'pickup', x: p.x, y: p.y, express: p.express };
-        events |= EVENT_PICKUP;
-      }
-    }
-
-    // --- delivery: carrying a parcel into a dock ring ---
-    if (ship.carrying) {
-      for (const dock of world.docks) {
-        if (dist(ship.x, ship.y, dock.x, dock.y) < dock.radius + 6) {
-          const parcel = ship.carrying;
-          const base = parcel.express ? PARCEL.expressPoints : PARCEL.deliverPoints;
-          const gained = base * world.combo;
-          world.score += gained;
-          world.delivered += 1;
-          world.deliveredInWave += 1;
-          addPopup(dock.x, dock.y - dock.radius - 8, `+${gained}`, '#4dff88');
-          world.lastEvent = { type: 'deliver', x: dock.x, y: dock.y, gained };
-          events |= EVENT_DELIVER;
-          ship.carrying = null;
-          world.combo = Math.min(COMBO.max, world.combo + 1);
-          if (world.deliveredInWave >= PARCEL.quotaForWave(world.wave)) {
-            const next = Math.min(WAVE.max, world.wave + 1);
-            startWave(next);
-            events |= EVENT_WAVE;
-          }
-          break;
-        }
-      }
-    }
-
-    // --- asteroids drift, tumble, hit or nearly miss ---
-    for (const rock of world.asteroids) {
-      rock.x += rock.vx * dt;
-      rock.y += rock.vy * dt;
-      rock.angle += rock.spin * dt;
-      if (rock.x < rock.radius) { rock.x = rock.radius; rock.vx = Math.abs(rock.vx); }
-      if (rock.x > FIELD.width - rock.radius) { rock.x = FIELD.width - rock.radius; rock.vx = -Math.abs(rock.vx); }
-      if (rock.y < 64 + rock.radius) { rock.y = 64 + rock.radius; rock.vy = Math.abs(rock.vy); }
-      if (rock.y > FIELD.height - rock.radius) { rock.y = FIELD.height - rock.radius; rock.vy = -Math.abs(rock.vy); }
-      if (rock.tumbler) {
-        rock.retarget -= dt;
-        if (rock.retarget <= 0) {
-          rock.retarget = ASTEROID.retargetEvery * (0.7 + world.rng() * 0.6);
-          const a = world.rng() * TAU;
-          const s = Math.sqrt(rock.vx * rock.vx + rock.vy * rock.vy);
-          rock.vx = Math.cos(a) * s;
-          rock.vy = Math.sin(a) * s;
-        }
-      }
-      if (rock.nearMissTimer > 0) {
-        rock.nearMissTimer -= dt;
-        if (rock.nearMissTimer <= 0) rock.nearMissReady = true;
-      }
-      const d = dist(ship.x, ship.y, rock.x, rock.y);
-      if (d < SHIP.radius + rock.radius - 2) {
-        if (ship.invuln <= 0) {
-          events |= damage(rock);
-          if (world.over) break;
-        }
-      } else if (rock.nearMissReady && d < SHIP.radius + rock.radius + COMBO.nearMissRadius) {
-        rock.nearMissReady = false;
-        rock.nearMissTimer = 1.5;
-        world.score += COMBO.nearMissPoints;
-        world.nearMisses += 1;
-        addPopup(ship.x, ship.y - 30, `NEAR MISS +${COMBO.nearMissPoints}`, '#ffe14d');
-        world.lastEvent = { type: 'nearmiss', x: (ship.x + rock.x) / 2, y: (ship.y + rock.y) / 2 };
-        events |= EVENT_NEARMISS;
-      }
-    }
-
-    // --- popups fade ---
-    for (let i = world.popups.length - 1; i >= 0; i -= 1) {
-      const p = world.popups[i];
-      p.life -= dt;
-      p.y -= 22 * dt;
-      if (p.life <= 0) world.popups.splice(i, 1);
-    }
-
-    return events;
-  }
-
-  return { state: world, reset, setWave, step, addPopup };
 }

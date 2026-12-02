@@ -1,116 +1,68 @@
-// The screenshot scenes behind ?shot=start|play|wave|end. Each one plays the real
-// rules forward from a fresh world for a fixed number of steps, steered by a simple
-// autopilot (steer toward the nearest parcel, or the dock while carrying, while
-// pushing away from nearby rocks), so the frame is what a short game really looks
-// like and the same seed always gives the same frame.
-import { FIELD, STEP } from './config.js';
-import { EVENT_OVER } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { INK } from './config.js';
+import { burst, label, tickParticles } from './particles.js';
+import { createWorld, enterWave } from './world.js';
 
-const START_SECONDS = 6;
-const PLAY_SECONDS = 24;
-const WAVE_SECONDS = 9;
-const END_LIMIT_SECONDS = 600;
-const SAMPLE = 1 / 30;
+const placements = {
+  start: [[104, 164], [135, 440], [822, 444], [852, 170], [758, 352]],
+  play: [[185, 203], [333, 397], [483, 259], [674, 432], [821, 177], [882, 355], [171, 478]],
+  wave: [[154, 188], [243, 292], [329, 173], [388, 380], [475, 242], [540, 415], [646, 207], [682, 470], [835, 171], [859, 364], [263, 468]],
+  end: [[125, 207], [180, 386], [288, 175], [329, 424], [443, 241], [540, 419], [612, 164], [704, 382], [833, 196], [858, 390], [754, 489]],
+};
 
-/**
- * A thrust vector for this step: toward the goal (nearest parcel, or the dock
- * while carrying), with a push away from any rock closer than `avoid` px. The
- * play pilot is cautious; the end pilot ignores rocks, so it is caught out once
- * the rocks speed up, as a hurried player is.
- */
-function autopilot(state, cautious, avoid = 170) {
-  const ship = state.ship;
-  let gx;
-  let gy;
-  if (ship.carrying) {
-    const dock = state.docks[0];
-    gx = dock.x;
-    gy = dock.y;
-  } else {
-    let best = null;
-    let bestD = Infinity;
-    for (const p of state.parcels) {
-      const d = (p.x - ship.x) * (p.x - ship.x) + (p.y - ship.y) * (p.y - ship.y);
-      if (d < bestD) {
-        bestD = d;
-        best = p;
-      }
-    }
-    if (!best) {
-      gx = FIELD.width / 2;
-      gy = FIELD.height / 2;
-    } else {
-      gx = best.x;
-      gy = best.y;
-    }
-  }
-  let ax = gx - ship.x;
-  let ay = gy - ship.y;
-  const goalLen = Math.sqrt(ax * ax + ay * ay) || 1;
-  ax /= goalLen;
-  ay /= goalLen;
-  if (cautious) {
-    for (const rock of state.asteroids) {
-      const dx = ship.x - rock.x;
-      const dy = ship.y - rock.y;
-      const d = Math.sqrt(dx * dx + dy * dy);
-      if (d < avoid && d > 0.01) {
-        const push = (avoid - d) / avoid * 2.2;
-        ax += (dx / d) * push;
-        ay += (dy / d) * push;
-      }
-    }
-  }
-  const len = Math.sqrt(ax * ax + ay * ay) || 1;
-  return { x: ax / len, y: ay / len };
-}
+export function stageShot(scene, seed) {
+  if (!Object.hasOwn(placements, scene)) return null;
+  const world = createWorld(seed);
+  const dense = scene === 'wave';
+  world.wave = scene === 'start' ? 1 : scene === 'play' ? 2 : 4;
+  if (world.wave > 1) enterWave(world);
+  world.time = 12.4;
+  world.banner = 0;
+  world.rocks.forEach((rock, index) => {
+    [rock.x, rock.y] = placements[scene][index];
+  });
+  if (scene === 'start') return world;
 
-/**
- * Set `world` to the named scene and return the screen to draw over it and the
- * best score to show. Scenes: start (title), play (wave 2 mid-action), wave
- * (dense wave 4 with an express parcel), end (game over with a final score).
- */
-export function stageShot(name, world, onEvent) {
-  world.reset(1);
-  if (name !== 'play' && name !== 'wave' && name !== 'end') {
-    for (let i = 0; i < START_SECONDS / STEP; i += 1) world.step(STEP, 0, 0);
-    return { screen: SCREEN_TITLE, best: 0 };
+  world.state = scene === 'end' ? 'over' : 'playing';
+  world.score = dense ? 1920 : scene === 'end' ? 2380 : 550;
+  world.best = world.score;
+  world.delivered = dense ? 12 : scene === 'end' ? 14 : 4;
+  world.chain = dense ? 4 : scene === 'end' ? 0 : 2;
+  world.progress = dense ? 3 : scene === 'end' ? 5 : 1;
+  world.hull = dense ? 2 : scene === 'end' ? 0 : 3;
+  world.parcels = [
+    { x: 250, y: 234 },
+    { x: 519, y: 463 },
+    { x: 835, y: 470 },
+  ];
+  if (scene === 'end') {
+    world.notice = 'HULL HIT — ROCK';
+    Object.assign(world.ship, { x: 754, y: 386, angle: -0.4 });
+    burst(world.fx, 754, 386, INK.rust, 36, 210);
+    tickParticles(world.fx, 0.17, world.ship);
+    return world;
   }
-  if (name === 'wave') {
-    world.setWave(4);
-    for (let i = 0; i < WAVE_SECONDS / STEP; i += 1) {
-      const v = autopilot(world.state, true, 230);
-      const events = world.step(STEP, v.x, v.y);
-      if (onEvent) onEvent(events, world);
-      if (events & EVENT_OVER) break;
-    }
-    return { screen: world.state.over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
-  }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const cautious = name !== 'end';
-  let over = false;
-  for (let i = 0; i < limit / STEP; i += 1) {
-    const v = autopilot(world.state, cautious);
-    const events = world.step(STEP, v.x, v.y);
-    if (onEvent) onEvent(events, world);
-    if (events & EVENT_OVER) {
-      over = true;
-      break;
-    }
-    // The play scene wants wave 2 mid-action: stop once wave 2 is well under way.
-    if (name === 'play' && world.state.wave >= 2 && world.state.deliveredInWave >= 1) break;
-  }
-  if (name === 'end' && !over) {
-    // A careless pilot should always die; if it somehow survives, the rocks
-    // finish the job through the real damage path.
-    while (!world.state.over) {
-      const rock = world.state.asteroids[0];
-      world.state.ship.x = rock.x;
-      world.state.ship.y = rock.y;
-      world.state.ship.invuln = 0;
-      world.step(STEP, 0, 0);
+
+  world.cargo = { express: false, life: Infinity };
+  const x = dense ? 559 : 591;
+  const y = dense ? 320 : 364;
+  Object.assign(world.ship, { x, y, vx: 190, vy: -75, angle: -0.39, thrust: true });
+  for (let index = 0; index < 12; index++) {
+    const age = index * 0.014;
+    burst(world.fx, x - 21 - index * 5, y + 9 + index * 2, INK.cyan, 2, 42);
+    const flecks = world.fx.flecks.slice(-2);
+    for (const fleck of flecks) {
+      fleck.life -= age;
+      fleck.x += fleck.vx * age;
+      fleck.y += fleck.vy * age;
     }
   }
-  return { screen: world.state.over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+  if (dense) {
+    world.parcels[0] = { x: 648, y: 269, express: true, life: 5.8 };
+    burst(world.fx, 505, 275, INK.gold, 27, 130);
+    world.ship.thrust = false;
+    tickParticles(world.fx, 0.14, world.ship);
+    world.ship.thrust = true;
+    label(world.fx, 509, 294, 'NEAR MISS +10', INK.gold);
+  }
+  return world;
 }

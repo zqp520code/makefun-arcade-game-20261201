@@ -1,81 +1,44 @@
-// Tiny WebAudio synth: every sound is an oscillator blip made in code, no audio
-// files. Nothing plays until the first user gesture unlocks the audio context.
+const cues = {
+  pickup: [[660, 0, 0.09], [910, 0.055, 0.13]],
+  delivery: [[523, 0, 0.18], [659, 0.055, 0.19], [784, 0.11, 0.27]],
+  hit: [[115, 0, 0.27, 'triangle']],
+  wave: [[330, 0, 0.14], [495, 0.1, 0.16], [660, 0.2, 0.32]],
+  near: [[1350, 0, 0.065]],
+  end: [[220, 0, 0.16], [165, 0.13, 0.2], [110, 0.29, 0.35, 'triangle']],
+};
 
 export function createAudio() {
-  let ctx = null;
+  let context;
   let muted = false;
 
-  function ensure() {
-    if (ctx) {
-      if (ctx.state === 'suspended') void ctx.resume();
-      return ctx;
-    }
-    const AC = window.AudioContext ?? window.webkitAudioContext;
-    if (!AC) return null;
-    ctx = new AC();
-    return ctx;
-  }
-
-  /** Unlock audio from a user gesture (call from a key/click handler). */
-  function unlock() {
-    ensure();
-  }
-
-  function tone(freq, dur, type, volume, slideTo) {
-    if (muted) return;
-    const ac = ensure();
-    if (!ac) return;
-    const now = ac.currentTime;
-    const osc = ac.createOscillator();
-    const gain = ac.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, now);
-    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(1, slideTo), now + dur);
-    gain.gain.setValueAtTime(volume, now);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
-    osc.connect(gain);
-    gain.connect(ac.destination);
-    osc.start(now);
-    osc.stop(now + dur);
-  }
-
   return {
-    unlock,
-    toggleMute() {
-      muted = !muted;
-      return muted;
+    get muted() { return muted; },
+    unlock() {
+      if (!window.AudioContext) return;
+      try {
+        context ??= new AudioContext();
+        if (context.state === 'suspended') context.resume().catch(() => {});
+      } catch {
+        // Sound is optional when the browser cannot open an audio device.
+      }
     },
-    isMuted() {
-      return muted;
-    },
-    /** Short blip when a parcel is picked up. */
-    pickup() {
-      tone(660, 0.09, 'sine', 0.18, 990);
-    },
-    /** Two-note chime when a parcel is delivered. */
-    deliver() {
-      tone(523, 0.12, 'triangle', 0.22);
-      setTimeout(() => tone(784, 0.18, 'triangle', 0.22), 90);
-    },
-    /** Low thud when the hull is hit. */
-    hit() {
-      tone(160, 0.28, 'sawtooth', 0.3, 55);
-    },
-    /** Rising fanfare when a wave is cleared. */
-    wave() {
-      [392, 523, 659].forEach((f, i) => setTimeout(() => tone(f, 0.16, 'triangle', 0.2), i * 90));
-    },
-    /** High tick for a near-miss bonus. */
-    nearMiss() {
-      tone(1320, 0.06, 'sine', 0.12, 1760);
-    },
-    /** Descending buzz for game over. */
-    gameOver() {
-      [330, 262, 196].forEach((f, i) => setTimeout(() => tone(f, 0.22, 'sawtooth', 0.18), i * 140));
-    },
-    /** Warning tick when an express parcel is about to expire. */
-    expressTick() {
-      tone(880, 0.05, 'square', 0.08);
+    toggle() { muted = !muted; },
+    play(cue) {
+      if (muted || context?.state !== 'running') return;
+      for (const [pitch, offset, duration, type = 'sine'] of cues[cue]) {
+        const start = context.currentTime + offset;
+        const note = context.createOscillator();
+        const volume = context.createGain();
+        note.type = type;
+        note.frequency.setValueAtTime(pitch, start);
+        if (cue === 'hit') note.frequency.exponentialRampToValueAtTime(42, start + duration);
+        volume.gain.setValueAtTime(0.001, start);
+        volume.gain.exponentialRampToValueAtTime(0.115, start + 0.012);
+        volume.gain.exponentialRampToValueAtTime(0.001, start + duration);
+        note.connect(volume).connect(context.destination);
+        note.start(start);
+        note.stop(start + duration);
+      }
     },
   };
 }
